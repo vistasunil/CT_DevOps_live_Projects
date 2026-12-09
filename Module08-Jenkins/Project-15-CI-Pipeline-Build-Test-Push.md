@@ -125,12 +125,52 @@ sudo apt-get install -y jenkins
 sudo systemctl enable --now jenkins
 sudo systemctl status jenkins --no-pager
 ```
+#### Optional Step: To use Nginx redirect to access jenkins on Port 80 instead of 8080.
 
 ```bash
-# Open port 8080 to YOUR IP only
-gcloud compute firewall-rules create allow-jenkins \
-  --allow tcp:8080 --target-tags jenkins --source-ranges <your-ip>/32
+sudo apt update
+sudo apt install nginx -y
+```
 
+Add a file using as below:
+```bash
+sudo vim /etc/nginx/sites-available/jenkins
+```
+
+Add below content to this file and save:
+```bash
+server {
+    listen 80;
+    server_name 54.92.179.94;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 90s;
+    }
+}
+```
+
+Do further configuration to add redirect by running below commands:
+
+```bash
+sudo ln -s /etc/nginx/sites-available/jenkins /etc/nginx/sites-enabled/jenkins
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
+```
+
+#### If not using above Nginx redirect then open port 8080 to your VM in firewall (AWS/GCP/Azure)
+Get the password to login
+
+```bash
 sudo cat /var/lib/jenkins/secrets/initialAdminPassword
 ```
 
