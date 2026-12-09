@@ -231,7 +231,302 @@ sudo systemctl restart jenkins
 
 > Use a registry **access token**, not your account password, and give it push scope only.
 
-### Step 4 — The application repo
+### Step 4 — Complete application repository
+
+The original exercise assumes an application exists. A repository containing only `Jenkinsfile` and `Dockerfile` cannot run `mvn clean verify`. Add these files to the root of `jenkins-ci`:
+
+```text
+jenkins-ci/
+├── Jenkinsfile
+├── Dockerfile
+├── pom.xml
+└── src/
+    ├── main/java/com/acmedevops/OrdersApplication.java
+    └── test/java/com/acmedevops/OrdersApplicationTest.java
+```
+
+### 4.1 `pom.xml`
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.7</version>
+        <relativePath/>
+    </parent>
+    <groupId>com.acmedevops</groupId>
+    <artifactId>orders-api</artifactId>
+    <version>1.0.0</version>
+    <name>orders-api</name>
+    <description>Jenkins CI demonstration Orders API</description>
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+```
+
+### 4.2 `src/main/java/com/acmedevops/OrdersApplication.java`
+
+```java
+package com.acmedevops;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@SpringBootApplication
+@RestController
+public class OrdersApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(OrdersApplication.class, args);
+    }
+
+    @GetMapping("/health")
+    public String health() {
+        return "UP";
+    }
+
+    @GetMapping("/")
+    public String home() {
+        return "Orders API is running!";
+    }
+}
+```
+
+### 4.3 `src/test/java/com/acmedevops/OrdersApplicationTest.java`
+
+```java
+package com.acmedevops;
+
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class OrdersApplicationTest {
+    @Test
+    void healthEndpointReturnsUp() {
+        assertEquals("UP", new OrdersApplication().health());
+    }
+
+    @Test
+    void homeEndpointReturnsMessage() {
+        assertEquals("Orders API is running!", new OrdersApplication().home());
+    }
+}
+```
+
+These are simple unit tests of controller methods, not HTTP integration tests. The Docker image smoke test later checks the real HTTP endpoint.
+
+### 4.4 `Dockerfile`
+
+The original example's health check calls `curl` in a Java runtime image where `curl` may not be installed. The following example uses a shell-based check and explicitly installs curl for a reliable HTTP health probe:
+
+```dockerfile
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+RUN mvn -B -q clean package -DskipTests
+
+FROM eclipse-temurin:21-jre
+LABEL org.opencontainers.image.title="orders-api"
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -u 10001 -m appuser \
+    && mkdir -p /opt/app && chown appuser:appuser /opt/app
+WORKDIR /opt/app
+COPY --from=build --chown=appuser:appuser /src/target/*.jar app.jar
+USER appuser
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
+  CMD curl -fsS http://localhost:8080/health || exit 1
+ENTRYPOINT ["java", "-jar", "/opt/app/app.jar"]
+```
+
+## 5. Corrected Jenkinsfile
+
+This is a working lab-oriented version of the original declarative pipeline. It retains the core CI stages, fixes the eager global credential lookup, handles missing test reports without hiding Maven failures, uses Git branch metadata correctly in multibranch jobs, and binds the smoke-test port to loopback. The Selenium UI test parameter and stage are intentionally removed.
+
+```groovy
+pipeline {
+    agent { label 'linux && docker' }
+
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+
+    parameters {
+        booleanParam(name: 'PUSH_IMAGE', defaultValue: false,
+                     description: 'Push image to Docker Hub (requires dockerhub-creds)')
+    }
+
+    environment {
+        IMAGE_NAME = 'acmedevops/orders-api'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                cleanWs()
+                checkout scm
+                sh 'pwd; ls -la; test -f pom.xml; git log -1 --oneline'
+                script {
+                    env.GIT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.GIT_BRANCH_ = env.BRANCH_NAME ?: (env.GIT_BRANCH ?: 'unknown')
+                    env.IMAGE_TAG = "git-${env.GIT_SHA}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.IMAGE_TAG}"
+                    currentBuild.description = "branch ${env.GIT_BRANCH_}"
+                }
+            }
+        }
+
+        stage('Static checks') {
+            parallel {
+                stage('Lint Dockerfile') {
+                    steps {
+                        sh '''
+                            docker run --rm -i hadolint/hadolint:latest-debian \
+                                hadolint --no-fail - < Dockerfile | tee hadolint.txt
+                        '''
+                        archiveArtifacts artifacts: 'hadolint.txt', allowEmptyArchive: true
+                    }
+                }
+                stage('Secret scan') {
+                    steps {
+                        sh '''
+                            if grep -rInE '(AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,})' \
+                              --exclude-dir=.git --exclude-dir=target .; then
+                                echo 'Potential secret found'; exit 1
+                            fi
+                            echo 'No matching obvious secret patterns found'
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Build & unit test') {
+            steps {
+                sh 'mvn -B clean verify'
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'target/surefire-reports/*.xml'
+                    archiveArtifacts artifacts: 'target/*.jar', fingerprint: true, allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Build image') {
+            steps {
+                sh '''
+                    docker build \
+                      --label "org.opencontainers.image.revision=${GIT_SHA}" \
+                      --label "ci.build=${BUILD_NUMBER}" \
+                      -t ${IMAGE_NAME}:${IMAGE_TAG} \
+                      -t ${IMAGE_NAME}:build-${BUILD_NUMBER} .
+                '''
+            }
+        }
+
+        stage('Image smoke test') {
+            steps {
+                sh '''
+                    docker rm -f smoke-${BUILD_NUMBER} 2>/dev/null || true
+                    docker run -d --name smoke-${BUILD_NUMBER} \
+                      -p 127.0.0.1:18080:8080 ${IMAGE_NAME}:${IMAGE_TAG}
+                    for i in $(seq 1 30); do
+                        if curl -fsS http://127.0.0.1:18080/health >/dev/null; then
+                            echo 'Image smoke test PASSED'; exit 0
+                        fi
+                        sleep 3
+                    done
+                    echo 'Image smoke test FAILED'
+                    docker logs smoke-${BUILD_NUMBER} || true
+                    exit 1
+                '''
+            }
+            post {
+                always {
+                    sh 'docker rm -f smoke-${BUILD_NUMBER} 2>/dev/null || true'
+                }
+            }
+        }
+
+        stage('Push image') {
+            when {
+                allOf {
+                    expression { return params.PUSH_IMAGE }
+                    anyOf { branch 'main'; branch 'release/*' }
+                }
+            }
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-creds',
+                    usernameVariable: 'DH_USER',
+                    passwordVariable: 'DH_TOKEN'
+                )]) {
+                    sh '''
+                        echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+                        docker push ${IMAGE_NAME}:${IMAGE_TAG}
+                        docker push ${IMAGE_NAME}:build-${BUILD_NUMBER}
+                        docker logout
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success { echo "BUILD OK - image ${IMAGE_NAME}:${IMAGE_TAG}" }
+        failure { echo 'BUILD FAILED - inspect stage logs and test reports' }
+        unstable { echo 'BUILD UNSTABLE - review tests' }
+        always {
+            script {
+                if (getContext(hudson.FilePath)) {
+                    sh 'docker image prune -f || true'
+                    cleanWs(notFailBuild: true)
+                } else {
+                    echo 'No workspace context; skipping Docker prune and workspace cleanup'
+                }
+            }
+        }
+    }
+}
+```
 
 ```
 orders-api/
