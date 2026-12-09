@@ -213,7 +213,7 @@ user's SSH key credential. Confirm the node shows **Connected**.
 **"Disk space is below threshold of 1.00 GiB. Only 449.55 MiB out of 454.30 MiB left on /tmp."**
 
 ```bash
-sudo mount -o remount,size=1G /tmp
+sudo mount -o remount,size=2100M /tmp
 df -h /tmp
 sudo systemctl daemon-reload
 sudo systemctl restart jenkins
