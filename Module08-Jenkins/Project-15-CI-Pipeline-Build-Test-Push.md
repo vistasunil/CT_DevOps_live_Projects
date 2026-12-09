@@ -209,6 +209,16 @@ In Jenkins: **Manage Jenkins → Nodes → New Node** → `agent-1`, permanent a
 remote root `/home/jenkins`, labels `linux docker maven`, launch via SSH with the `jenkins`
 user's SSH key credential. Confirm the node shows **Connected**.
 
+#### If you see below error on Jenkins agent then run next commands to increase the size of /tmp dir:
+**"Disk space is below threshold of 1.00 GiB. Only 449.55 MiB out of 454.30 MiB left on /tmp."**
+
+```bash
+sudo mount -o remount,size=1G /tmp
+df -h /tmp
+sudo systemctl daemon-reload
+sudo systemctl restart jenkins
+```
+
 ### Step 3 — Credentials (never in the Jenkinsfile)
 
 **Manage Jenkins → Credentials → System → Global**:
