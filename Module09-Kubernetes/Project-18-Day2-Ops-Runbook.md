@@ -211,6 +211,7 @@ spec:
 ```
 
 ```bash
+kubectl create ns shop
 kubectl apply -f ops/api-deployment.yaml
 kubectl -n shop rollout status deploy/api
 kubectl -n shop rollout history deploy/api
