@@ -140,291 +140,309 @@ mitigation for any post-deployment incident.
 
 ## 5. Hands-on implementation
 
-### Step 1 — A deployment built for safe rollouts
+# Project 18: Kubernetes Day-2 Operations Runbook (Portable, No Ingress Controller)
 
-`ops/api-deployment.yaml`:
+**Module:** 9 - Kubernetes  
+**Level:** L3 - Senior  
+**Role:** Platform SRE  
+**Platforms:** EKS, GKE, AKS, RKE2, kind, minikube, and conformant Kubernetes clusters  
+**Prerequisites:** `kubectl` access with permissions to create namespace-scoped resources. Cluster-admin access is only needed for optional metrics-server installation.  
+**Ingress controller:** Not required. **Cloud load balancer:** Not required.
 
-```yaml
+> This is a portable, self-contained adaptation of the Project 18 exercise. It uses a ClusterIP Service and an in-cluster client instead of an ingress-nginx controller, public node IP, or NodePort. The workload image is NGINX as an ordinary application container; **it is not the NGINX Ingress Controller**. For production use, replace the demonstration image and probes with those of your application.
+
+### 5.1. Learning objectives
+
+1. Roll out and roll back a Deployment safely.
+2. Understand startup, readiness, and liveness probes.
+3. Measure client-visible failures during a rolling update, independently of any ingress controller.
+4. Configure CPU-based HPA when metrics are available.
+5. Configure a PodDisruptionBudget, graceful shutdown, quotas, and limits.
+6. Triage common incidents using `kubectl`.
+7. Clean up all exercise resources.
+
+### 5.2. Architecture
+
+```text
+Operator terminal                  Kubernetes cluster (any provider)
+      |                                        |
+      | kubectl port-forward (optional)        |
+      +------------------------------------> Service shop/api (ClusterIP:80)
+                                               |
+In-cluster curl Job/Pod ----------------------> | --> Deployment api (4 pods, port 80)
+                                               |        readiness/startup/liveness
+                                               |
+                                    HPA --> Deployment (if metrics API works)
+```
+
+All validation traffic goes through the Kubernetes Service. No ingress, Gateway API controller, cloud load balancer, node public IP, DNS record, or provider-specific annotation is required.
+
+### 5.3. Preflight
+
+```bash
+kubectl config current-context
+kubectl get nodes
+kubectl auth can-i create deployments -n default
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes >/dev/null && echo 'Metrics API available' || echo 'Metrics API unavailable: HPA lab optional until installed'
+mkdir -p ops
+kubectl create namespace shop --dry-run=client -o yaml | kubectl apply -f -
+```
+
+> Ensure you are on a disposable/training cluster or have approval to create resources. `shop` is a dedicated exercise namespace. On clusters with restricted Pod Security Admission, use an approved image and adjust security settings as necessary.
+
+### 5.4. Baseline application and ClusterIP Service
+
+Create both manifests without shell variable expansion:
+
+```bash
+cat <<'EOF_MANIFEST' > ops/api.yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: api
   namespace: shop
-  labels: { app: api, tier: backend, env: dev }
   annotations:
-    kubernetes.io/change-cause: "v1 baseline"
+    kubernetes.io/change-cause: "baseline nginx:1.29"
 spec:
   replicas: 4
   revisionHistoryLimit: 10
-  minReadySeconds: 10                 # a pod must stay Ready this long before it counts
-  progressDeadlineSeconds: 300        # rollout is marked failed after this
+  minReadySeconds: 10
+  progressDeadlineSeconds: 300
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1                     # one extra pod during the update
-      maxUnavailable: 0               # never go below the desired capacity
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
-    matchLabels: { app: api }
+    matchLabels:
+      app: api
   template:
     metadata:
-      labels: { app: api, tier: backend, env: dev }
+      labels:
+        app: api
     spec:
       terminationGracePeriodSeconds: 45
       containers:
-        - name: api
-          image: nginx:1.29
-          ports:
-            - { containerPort: 80, name: http }
+      - name: api
+        image: nginx:1.29
+        ports:
+        - name: http
+          containerPort: 80
+        startupProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 2
+          failureThreshold: 30
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 2
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 10; nginx -s quit"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 300m
+            memory: 192Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector:
+    app: api
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+EOF_MANIFEST
 
-          startupProbe:               # slow boot protection
-            httpGet: { path: /, port: http }
-            failureThreshold: 30
-            periodSeconds: 2          # allows up to 60s to start
-
-          readinessProbe:             # controls Service endpoint membership
-            httpGet: { path: /, port: http }
-            initialDelaySeconds: 2
-            periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 2
-            successThreshold: 1
-
-          livenessProbe:              # cheap, local, no dependencies
-            httpGet: { path: /, port: http }
-            initialDelaySeconds: 15
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-
-          lifecycle:
-            preStop:
-              exec:
-                # let the endpoint removal propagate before the process dies
-                command: ["sh", "-c", "sleep 10; nginx -s quit"]
-
-          resources:
-            requests: { cpu: "100m", memory: "64Mi" }
-            limits:   { cpu: "300m", memory: "192Mi" }
-
-          securityContext:
-            allowPrivilegeEscalation: false
+kubectl apply -f ops/api.yaml
+kubectl -n shop rollout status deployment/api --timeout=5m
+kubectl -n shop get deployment,service,pods -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
 ```
 
+**Probe roles:** startup protects slow initialization; readiness removes unhealthy pods from Service traffic; liveness restarts a wedged container. Avoid checking transient external dependencies in liveness. The simple `/` path is only a demo endpoint.
+
+### 5.5. Drill A: rolling update with continuous Service traffic
+
+**Terminal 1: create a persistent in-cluster test client.** The client needs outbound access to the `shop/api` Service and access to pull the public curl image. If a NetworkPolicy blocks it, allow the client-to-Service traffic first.
+
 ```bash
-kubectl create ns shop
-kubectl apply -f ops/api-deployment.yaml
-kubectl -n shop rollout status deploy/api
-kubectl -n shop rollout history deploy/api
+kubectl -n shop run traffic-client --image=curlimages/curl:8.12.1 --restart=Never \
+  --command -- sh -c 'sleep 86400'
+kubectl -n shop wait --for=condition=Ready pod/traffic-client --timeout=120s
 ```
 
-### Step 2 — Drill A: zero-downtime rolling update
-
-Terminal 1 — continuous traffic probe:
+Run the request loop **inside** the cluster, so the test is independent of your laptop, public IPs, ingress, and port-forward reconnects:
 
 ```bash
-HTTP_NODEPORT=$(kubectl -n ingress-nginx get svc ingress-nginx-controller \
-  -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}')
-NODE_IP=<any-node-ip>
-
-OK=0; FAIL=0
-while true; do
-  if curl -s -o /dev/null -m 2 -H "Host: api.shop.local" \
-       "http://${NODE_IP}:${HTTP_NODEPORT}/"; then
-    OK=$((OK+1))
-  else
-    FAIL=$((FAIL+1))
-  fi
-  printf "\rOK=%d FAIL=%d" "$OK" "$FAIL"
-  sleep 0.3
-done
+kubectl -n shop exec -it traffic-client -- sh -c '
+  ok=0; fail=0
+  while true; do
+    code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 3 http://api.shop.svc.cluster.local/ 2>/dev/null) || code=000
+    if [ "$code" = 200 ]; then ok=$((ok+1)); else fail=$((fail+1)); fi
+    printf "OK=%s FAIL=%s last_http=%s\n" "$ok" "$fail" "$code"
+    sleep 0.2
+  done'
 ```
 
-Terminal 2 — perform the update:
+**Terminal 2: trigger a rolling update** (a Deployment template annotation changes the revision without relying on an additional image tag):
 
 ```bash
-kubectl -n shop set image deploy/api api=nginx:1.28 \
-  --record=false
-kubectl -n shop annotate deploy/api kubernetes.io/change-cause="v2 nginx 1.28" --overwrite
-kubectl -n shop rollout status deploy/api --timeout=5m
+kubectl -n shop annotate deployment/api kubernetes.io/change-cause='drill A: rolling restart' --overwrite
+kubectl -n shop rollout restart deployment/api
+kubectl -n shop rollout status deployment/api --timeout=5m
+kubectl -n shop rollout history deployment/api
 kubectl -n shop get pods -l app=api -w
 ```
 
-**Expected: `FAIL` stays at 0.** Record the numbers.
+The goal is zero failed requests under normal cluster capacity and networking conditions, **not a guarantee**. `maxUnavailable: 0` does not protect against node loss, resource exhaustion, or broken applications. Stop the loop with Ctrl+C and record the observed failure count.
 
-Then re-run the same drill with `maxUnavailable: 1, maxSurge: 0` and no `preStop`/`minReadySeconds`
-to observe failures appear — that contrast is the point of the drill.
-
-### Step 3 — Drill B: bad deployment and instant rollback
+#### Optional: test from your local CloudShell/terminal
 
 ```bash
-# Deploy a broken image
-kubectl -n shop set image deploy/api api=nginx:does-not-exist
-kubectl -n shop annotate deploy/api kubernetes.io/change-cause="v3 BROKEN" --overwrite
-
-kubectl -n shop rollout status deploy/api --timeout=90s   # will NOT succeed
-kubectl -n shop get pods -l app=api                       # ImagePullBackOff on the new pod
+kubectl -n shop port-forward service/api 8080:80
 ```
 
-Notice: because `maxUnavailable: 0`, the **old pods are still serving**. Your traffic probe still
-shows `FAIL=0`. That is the design working.
+In another terminal:
 
 ```bash
-# Mitigate first
-kubectl -n shop rollout undo deploy/api
-kubectl -n shop rollout status deploy/api
-kubectl -n shop rollout history deploy/api
-
-# Roll back to a specific revision
-kubectl -n shop rollout history deploy/api --revision=2
-kubectl -n shop rollout undo deploy/api --to-revision=2
+curl -i http://127.0.0.1:8080/
 ```
 
-### Step 4 — Drill C: prove what each probe does
+Port-forward is for interactive testing, not a production traffic path or reliable zero-downtime measurement: the connection can drop when the selected backend pod is replaced.
 
-Break **readiness** only:
+### 5.6. Drill B: broken image and rollback
 
 ```bash
-kubectl -n shop patch deploy/api --type=json -p='[
-  {"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path",
-   "value":"/definitely-not-here"}]'
-
-kubectl -n shop get pods -l app=api        # READY 0/1, but NOT restarting
-kubectl -n shop get endpoints api-svc      # endpoints drain to empty
-curl -s -o /dev/null -w '%{http_code}\n' -H "Host: api.shop.local" \
-  "http://${NODE_IP}:${HTTP_NODEPORT}/"    # 503 - Ingress has no healthy backend
+kubectl -n shop set image deployment/api api=nginx:does-not-exist
+kubectl -n shop rollout status deployment/api --timeout=90s || true
+kubectl -n shop get pods
+kubectl -n shop describe deployment api
+kubectl -n shop rollout history deployment/api
+kubectl -n shop rollout undo deployment/api
+kubectl -n shop rollout status deployment/api --timeout=5m
+kubectl -n shop get pods -l app=api
 ```
 
-> Lesson: readiness removes traffic without killing the pod. The pod stays available for debugging.
+**Expected:** New pods show `ErrImagePull` or `ImagePullBackOff`; existing Ready replicas continue serving if capacity allows; rollback restores the previous pod template. Do not interpret a timed-out rollout as automatic rollback: the operator explicitly runs `rollout undo`.
+
+### 5.7. Drill C: probe behavior
 
 ```bash
-kubectl -n shop rollout undo deploy/api
+kubectl -n shop describe deployment api
+kubectl -n shop get pods -l app=api -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api -o yaml
+kubectl -n shop get events --sort-by=.lastTimestamp
 ```
 
-Break **liveness** only:
+To safely demonstrate a failing readiness probe, temporarily change the readiness path to a nonexistent endpoint and restore it afterward:
 
 ```bash
-kubectl -n shop patch deploy/api --type=json -p='[
-  {"op":"replace","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/path",
-   "value":"/definitely-not-here"}]'
-
-kubectl -n shop get pods -l app=api -w     # RESTARTS climbs, then CrashLoopBackOff
-kubectl -n shop describe pod <pod> | grep -A5 Events
+kubectl -n shop patch deployment api --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/missing-readiness"}]'
+kubectl -n shop rollout status deployment/api --timeout=60s || true
+kubectl -n shop get pods -l app=api
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop patch deployment api --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/"}]'
+kubectl -n shop rollout status deployment/api --timeout=5m
 ```
 
-> Lesson: liveness restarts. A dependency check here would restart every pod during any outage.
+Readiness failures prevent newly created pods from joining Service endpoints; the old Ready replicas remain until the update can proceed. Do not use this drill on a production workload.
+
+### 5.8. HPA and metrics
+
+Check metrics first:
 
 ```bash
-kubectl -n shop rollout undo deploy/api
-kubectl -n shop rollout status deploy/api
-```
-
-### Step 5 — metrics-server and `kubectl top`
-
-```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
-
-# Lab clusters with self-signed kubelet certs need this:
-kubectl -n kube-system patch deployment metrics-server --type=json -p='[
- {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-
-kubectl -n kube-system rollout status deploy/metrics-server
-sleep 30
 kubectl top nodes
-kubectl top pods -n shop
+kubectl -n shop top pods
 ```
 
-### Step 6 — HorizontalPodAutoscaler
+If these fail, **do not blindly install another metrics-server**. EKS, GKE, AKS, and self-managed clusters may use different supported installation and security settings. Ask the cluster administrator to enable the Kubernetes resource metrics API (`metrics.k8s.io`) using the platform-supported method. The rest of this runbook works without HPA.
 
-`ops/api-hpa.yaml`:
+Once metrics work, apply the HPA:
 
-```yaml
+```bash
+cat <<'EOF_HPA' > ops/hpa.yaml
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: api-hpa
+  name: api
   namespace: shop
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
     name: api
-  minReplicas: 2
-  maxReplicas: 10
+  minReplicas: 4
+  maxReplicas: 8
   metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 80
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
   behavior:
-    scaleUp:
-      stabilizationWindowSeconds: 30      # react quickly
-      policies:
-        - type: Percent
-          value: 100
-          periodSeconds: 30
     scaleDown:
-      stabilizationWindowSeconds: 300     # shrink slowly - avoid flapping
-      policies:
-        - type: Pods
-          value: 1
-          periodSeconds: 60
-```
-
-```bash
-kubectl apply -f ops/api-hpa.yaml
+      stabilizationWindowSeconds: 300
+EOF_HPA
+kubectl apply -f ops/hpa.yaml
 kubectl -n shop get hpa -w
 ```
 
-### Step 7 — Drill D: load test and observe autoscaling
+NGINX serving an empty page may not generate enough CPU to trigger scaling. To demonstrate HPA reliably, use a **separate CPU-intensive test workload** with appropriate CPU requests, or deploy a load-generating application. Do not promise that HTTP request volume alone will trigger this CPU-based HPA. HPA requires spare node capacity to schedule additional replicas. While HPA is active, do not manually manage the Deployment replica count.
+
+### 5.9. PodDisruptionBudget and graceful termination
 
 ```bash
-# Generate load from inside the cluster
-kubectl -n shop run loadgen --image=busybox:1.36 --restart=Never -- \
-  /bin/sh -c 'while true; do wget -q -O- http://api-svc.shop.svc.cluster.local > /dev/null; done'
-
-# Several generators for a real spike
-for i in 1 2 3 4 5; do
-  kubectl -n shop run loadgen-$i --image=busybox:1.36 --restart=Never -- \
-    /bin/sh -c 'while true; do wget -q -O- http://api-svc.shop.svc.cluster.local > /dev/null; done'
-done
-
-watch -n 5 'kubectl -n shop get hpa,pods'
-kubectl -n shop describe hpa api-hpa | tail -20     # scaling events
-```
-
-```bash
-# Remove the load and watch the slow scale-in
-kubectl -n shop delete pod -l run --ignore-not-found
-kubectl -n shop delete pod loadgen loadgen-1 loadgen-2 loadgen-3 loadgen-4 loadgen-5 \
-  --ignore-not-found
-kubectl -n shop get hpa -w     # scales back after the stabilisation window
-```
-
-Record: starting replicas, peak replicas, time to scale out, time to scale in.
-
-### Step 8 — Availability guards: PDB, quota, limits
-
-`ops/guards.yaml`:
-
-```yaml
+cat <<'EOF_PDB' > ops/pdb.yaml
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: api-pdb
+  name: api
   namespace: shop
 spec:
-  minAvailable: 2          # voluntary disruptions (drain, upgrade) must respect this
+  minAvailable: 3
   selector:
-    matchLabels: { app: api }
----
+    matchLabels:
+      app: api
+EOF_PDB
+kubectl apply -f ops/pdb.yaml
+kubectl -n shop get pdb api
+kubectl -n shop describe pdb api
+```
+
+A PDB limits **voluntary evictions** through the Eviction API; it does not prevent involuntary node failures or guarantee availability during every Deployment rollout. The `preStop` hook allows time for endpoint changes to propagate; keep `terminationGracePeriodSeconds` longer than the hook plus application shutdown time.
+
+### 5.10. Namespace governance
+
+Apply quota **after** the initial deployment and HPA/PDB exercises so it does not unexpectedly block the rollout surge. Size the quota to allow at least five pods during a four-replica rollout and up to eight replicas under HPA.
+
+```bash
+cat <<'EOF_GOV' > ops/governance.yaml
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -432,179 +450,61 @@ metadata:
   namespace: shop
 spec:
   hard:
-    requests.cpu: "4"
-    requests.memory: 4Gi
-    limits.cpu: "8"
-    limits.memory: 8Gi
-    pods: "40"
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "5"
+    limits.memory: 4Gi
+    pods: "15"
 ---
 apiVersion: v1
 kind: LimitRange
 metadata:
-  name: shop-defaults
+  name: shop-limits
   namespace: shop
 spec:
   limits:
-    - type: Container
-      default:            { cpu: "200m", memory: "128Mi" }   # applied if not specified
-      defaultRequest:     { cpu: "50m",  memory: "64Mi" }
-      max:                { cpu: "1",    memory: "1Gi" }
-```
-
-```bash
-kubectl apply -f ops/guards.yaml
+  - type: Container
+    defaultRequest:
+      cpu: 100m
+      memory: 64Mi
+    default:
+      cpu: 300m
+      memory: 192Mi
+EOF_GOV
+kubectl apply -f ops/governance.yaml
 kubectl -n shop describe quota shop-quota
-kubectl -n shop get pdb
+kubectl -n shop describe limitrange shop-limits
 ```
 
-Prove the quota works:
+Quotas also apply to the `traffic-client` pod. If you adapt the replica count or container sizes, recalculate the quota before applying.
+
+### 5.11. Incident response SOP
+
+**Priority:** Restore service safely, then investigate. Preserve available evidence before destructive changes.
 
 ```bash
-kubectl -n shop run hog --image=nginx:1.29 \
-  --overrides='{"spec":{"containers":[{"name":"hog","image":"nginx:1.29",
-  "resources":{"requests":{"cpu":"6"}}}]}}' --restart=Never
-# rejected: exceeds quota
-```
-
-Prove the PDB works:
-
-```bash
-kubectl drain <worker-1> --ignore-daemonsets --delete-emptydir-data
-# the drain respects minAvailable: 2 and evicts pods gradually
-kubectl -n shop get pods -o wide
-kubectl uncordon <worker-1>
-```
-
-### Step 9 — Kubernetes Dashboard (7.x via Helm)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
-helm version
-
-helm repo add kubernetes-dashboard https://kubernetes.github.io/dashboard/
-helm repo update
-helm upgrade --install kubernetes-dashboard kubernetes-dashboard/kubernetes-dashboard \
-  --create-namespace --namespace kubernetes-dashboard
-
-kubectl -n kubernetes-dashboard get pods
-```
-
-Create a **read-only** viewer account (least privilege — do not hand out cluster-admin):
-
-`ops/dashboard-viewer.yaml`:
-
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: dashboard-viewer
-  namespace: kubernetes-dashboard
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: dashboard-viewer
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: view                 # built-in read-only role
-subjects:
-  - kind: ServiceAccount
-    name: dashboard-viewer
-    namespace: kubernetes-dashboard
-```
-
-```bash
-kubectl apply -f ops/dashboard-viewer.yaml
-kubectl -n kubernetes-dashboard create token dashboard-viewer --duration=1h
-
-kubectl -n kubernetes-dashboard port-forward svc/kubernetes-dashboard-kong-proxy 8443:443
-# browse https://localhost:8443 and paste the token
-```
-
-> Access via `port-forward` only — never expose the Dashboard publicly.
-
-### Step 10 — The triage toolkit (practise these until they are muscle memory)
-
-```bash
-NS=shop
-
-kubectl -n $NS get pods -o wide
-kubectl -n $NS get events --sort-by=.lastTimestamp | tail -30
-kubectl -n $NS describe pod <pod>
-kubectl -n $NS logs <pod> --tail=100
-kubectl -n $NS logs <pod> --previous            # the crashed container's logs
-kubectl -n $NS logs -l app=api --tail=20 --prefix
-kubectl -n $NS exec -it <pod> -- sh
-kubectl -n $NS port-forward <pod> 8080:80       # bypass Service/Ingress to isolate the layer
-kubectl -n $NS get endpoints api-svc
-kubectl top pods -n $NS
+kubectl -n shop get deployment,replicasets,pods,service,hpa,pdb -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=api
+kubectl -n shop describe deployment api
+kubectl -n shop get events --sort-by=.lastTimestamp
+kubectl -n shop logs deployment/api --all-containers=true --tail=100
+kubectl -n shop top pods || true
 kubectl get nodes
-kubectl describe node <node> | grep -A10 "Allocated resources"
-kubectl -n $NS debug <pod> -it --image=nicolaka/netshoot --target=api
 ```
 
-Save as `ops/triage.sh`:
+| Symptom | First checks | Typical response |
+|---|---|---|
+| `Pending` | `describe pod`, quota, CPU/memory, taints, node capacity | Fix scheduling or capacity |
+| `ImagePullBackOff` | `describe pod`, image tag, registry auth | Restore known-good image |
+| `CrashLoopBackOff` | `logs --previous`, events, liveness | Fix app or probe; roll back bad release |
+| Running but no endpoints | Service selector, readiness, EndpointSlices | Fix selector or readiness failure |
+| Service HTTP 5xx / timeout | In-cluster `curl`, app logs, endpoints, NetworkPolicy | Isolate Service vs application vs network |
+| HPA not scaling | `describe hpa`, metrics API, CPU requests, node capacity | Fix metrics/requests or add capacity |
+| Rollout stalled | `rollout status`, ReplicaSets, image, quota, surge capacity | `rollout undo` when new release is the cause |
 
-```bash
-#!/usr/bin/env bash
-# One-shot evidence capture for an incident. Run BEFORE mitigating.
-set -uo pipefail
-NS="${1:?usage: triage.sh <namespace> [label]}"
-SEL="${2:-}"
-OUT="triage-${NS}-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$OUT"
+A plain `curl` exit code is not sufficient for HTTP success: use `curl --fail` or explicitly check status code 200 as in the traffic loop. Never assume that a `Running` pod is Ready.
 
-kubectl -n "$NS" get all -o wide            > "$OUT/01-all.txt" 2>&1
-kubectl -n "$NS" get pods -o yaml           > "$OUT/02-pods.yaml" 2>&1
-kubectl -n "$NS" get endpoints              > "$OUT/03-endpoints.txt" 2>&1
-kubectl -n "$NS" get events --sort-by=.lastTimestamp > "$OUT/04-events.txt" 2>&1
-kubectl -n "$NS" describe pods              > "$OUT/05-describe-pods.txt" 2>&1
-kubectl top pods -n "$NS"                   > "$OUT/06-top-pods.txt" 2>&1
-kubectl top nodes                           > "$OUT/07-top-nodes.txt" 2>&1
-kubectl get nodes -o wide                   > "$OUT/08-nodes.txt" 2>&1
-kubectl -n "$NS" get hpa,pdb,quota          > "$OUT/09-guards.txt" 2>&1
-
-if [ -n "$SEL" ]; then
-  for p in $(kubectl -n "$NS" get pods -l "$SEL" -o name); do
-    name="${p#pod/}"
-    kubectl -n "$NS" logs "$name" --tail=300            > "$OUT/log-$name.txt" 2>&1
-    kubectl -n "$NS" logs "$name" --previous --tail=300 > "$OUT/log-$name-previous.txt" 2>&1
-  done
-fi
-
-tar -czf "${OUT}.tar.gz" "$OUT"
-echo "Evidence bundle: ${OUT}.tar.gz"
-```
-
-```bash
-chmod +x ops/triage.sh
-./ops/triage.sh shop app=api
-```
-
-### Step 11 — Drill E: full incident simulation
-
-Have a colleague (or a script) introduce one fault without telling you:
-
-```bash
-# Fault menu - pick one at random
-kubectl -n shop set image deploy/api api=nginx:1.99-broken      # 1 bad image
-kubectl -n shop patch svc api-svc -p '{"spec":{"selector":{"app":"wrong"}}}'   # 2 selector
-kubectl -n shop patch deploy/api --type=json -p='[{"op":"replace",
-  "path":"/spec/template/spec/containers/0/resources/limits/memory","value":"8Mi"}]'  # 3 OOM
-kubectl -n shop scale deploy/api --replicas=0                   # 4 scaled to zero
-```
-
-For each: run `triage.sh`, state the diagnosis from the evidence, mitigate, and time yourself.
-Target: **under 5 minutes** from alert to mitigation.
-
-Repair commands:
-
-```bash
-kubectl -n shop rollout undo deploy/api
-kubectl -n shop patch svc api-svc -p '{"spec":{"selector":{"app":"api"}}}'
-kubectl apply -f ops/api-deployment.yaml
-```
+**Optional external access:** A `type: LoadBalancer` Service may be used when the platform provides an appropriate load-balancer implementation, but it is intentionally outside this portable exercise and may incur cloud charges.
 
 ---
 
@@ -645,12 +545,13 @@ kubectl apply -f ops/api-deployment.yaml
 
 ## 8. Cleanup
 
+Stop the traffic loop first, then remove the entire dedicated training namespace:
+
 ```bash
-kubectl -n shop delete hpa api-hpa
-kubectl -n shop delete -f ops/guards.yaml
-helm -n kubernetes-dashboard uninstall kubernetes-dashboard
-kubectl delete ns kubernetes-dashboard
-kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
+kubectl -n shop delete -f ops/governance.yaml
+kubectl -n shop delete -f ops/pdb.yaml
+kubectl -n shop delete -f ops/hpa.yaml
+kubectl -n shop delete -f api.yaml
 kubectl delete ns shop
 ```
 
@@ -691,3 +592,11 @@ rolling updates with verified sub-minute rollback, correctly scoped startup/read
 probes, metrics-server-driven horizontal autoscaling, PodDisruptionBudget and quota governance,
 and a scripted incident evidence-capture workflow that cut mean time to mitigation to under five
 minutes.*
+
+
+## Sources
+
+- Original project: https://github.com/vistasunil/CT_DevOps_live_Projects/blob/main/Module09-Kubernetes/Project-18-Day2-Ops-Runbook.md
+- Kubernetes documentation: https://kubernetes.io/docs/concepts/services-networking/service/
+- Kubernetes documentation: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+- Kubernetes documentation: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
